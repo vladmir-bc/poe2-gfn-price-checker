@@ -1,0 +1,84 @@
+import type { Server } from "http";
+import { app, net } from "electron";
+import type { Logger } from "./RemoteLogger";
+import { isTrustedLocalRequest } from "../../ipc/local-request-trust";
+
+const PROXY_HOSTS = [
+  { host: "www.pathofexile.com", official: true },
+  { host: "ru.pathofexile.com", official: true },
+  { host: "pathofexile.tw", official: true },
+  { host: "poe.game.daum.net", official: true },
+  { host: "jp.pathofexile.com", official: true },
+  { host: "de.pathofexile.com", official: true },
+  { host: "es.pathofexile.com", official: true },
+  { host: "br.pathofexile.com", official: true },
+  { host: "fr.pathofexile.com", official: true },
+  { host: "poe.ninja", official: false },
+  { host: "www.poeprices.info", official: false },
+  // me :)
+  { host: "api.exiledexchange2.dev", official: false },
+];
+
+// eslint-disable-next-line @typescript-eslint/no-extraneous-class
+export class HttpProxy {
+  constructor(server: Server, logger: Logger) {
+    server.addListener("request", (req, res) => {
+      if (!req.url?.startsWith("/proxy/")) return;
+      if (!isTrustedLocalRequest(req.headers)) {
+        if (!res.writableEnded) res.writeHead(403).end("Forbidden");
+        return;
+      }
+      const host = req.url.split("/", 3)[2];
+
+      const official = PROXY_HOSTS.find(
+        (entry) => entry.host === host,
+      )?.official;
+      if (official === undefined) return req.destroy();
+
+      const forwardedHeaders = { ...req.headers };
+      for (const key in forwardedHeaders) {
+        if (
+          key.startsWith("sec-") ||
+          key === "host" ||
+          key === "origin" ||
+          key === "content-length"
+        ) {
+          // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+          delete forwardedHeaders[key];
+        }
+      }
+
+      const proxyReq = net.request({
+        url: "https://" + req.url.slice("/proxy/".length),
+        method: req.method,
+        headers: {
+          ...forwardedHeaders,
+          "user-agent": app.userAgentFallback,
+        },
+        useSessionCookies: true,
+        referrerPolicy: "no-referrer-when-downgrade",
+      });
+      proxyReq.addListener("response", (proxyRes) => {
+        try {
+          const resHeaders = { ...proxyRes.headers };
+          delete resHeaders["content-encoding"];
+          res.writeHead(
+            proxyRes.statusCode,
+            proxyRes.statusMessage,
+            resHeaders,
+          );
+          (proxyRes as unknown as NodeJS.ReadableStream).pipe(res);
+        } catch (error) {
+          logger.write(`error [proxy] ${(error as Error).message} (${host})`);
+          res.destroy();
+        }
+      });
+      proxyReq.addListener("error", (err) => {
+        logger.write(`error [proxy] ${err.message} (${host})`);
+        res.destroy(err);
+      });
+
+      req.pipe(proxyReq as unknown as NodeJS.WritableStream);
+    });
+  }
+}

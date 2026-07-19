@@ -1,0 +1,27 @@
+publish: null
+appId: "local.poe2.gfn-price-checker"
+productName: "PoE2 GFN Price Checker"
+npmRebuild: true
+compression: normal
+files:
+  - "package.json"
+  - from: "dist"
+    to: "."
+    filter: ["main.js"]
+  - from: "../renderer/dist"
+    to: "."
+extraResources:
+  - from: "dist/gfn-vision-ocr"
+    to: "gfn-vision-ocr"
+  - from: "../LICENSE"
+    to: "LICENSE-PoE2-GFN-Price-Checker.txt"
+extraMetadata:
+  main: "main.js"
+mac:
+  target:
+    - target: "dmg"
+      arch:
+        - "arm64"
+  identity: "-"
+  entitlements: "build/entitlements.mac.plist"
+  entitlementsInherit: "build/entitlements.mac.plist"

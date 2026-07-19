@@ -1,0 +1,666 @@
+import fnv1a from "@sindresorhus/fnv1a";
+import type {
+  BaseType,
+  DropEntry,
+  AugmentDataByAugment,
+  AugmentDataByTradeId,
+  Stat,
+  StatMatcher,
+  TranslationDict,
+} from "./interfaces";
+import { loadClientStrings } from "../client-string-loader";
+import { useTradeData } from "@/web/background/TradeData";
+import { ItemCategory } from "@/parser/meta";
+import { ItemRarity } from "@/parser/ParsedItem";
+import { Host } from "@/web/background/IPC";
+import { reactive } from "vue";
+
+export * from "./interfaces";
+
+export let ITEM_DROP: DropEntry[];
+export let CLIENT_STRINGS: TranslationDict;
+export let CLIENT_STRINGS_REF: TranslationDict;
+export let APP_PATRONS: Array<{ from: string; months: number; style: number }>;
+export let AUGMENT_DATA_BY_AUGMENT: AugmentDataByAugment;
+export let AUGMENT_DATA_BY_TRADE_ID: AugmentDataByTradeId;
+
+export let AUGMENT_LIST: BaseType[];
+export const HIGH_VALUE_AUGMENTS_HARDCODED = new Set<string>([]);
+
+export let ITEM_BY_TRANSLATED: (
+  ns: BaseType["namespace"],
+  name: string,
+) => BaseType[] | undefined = () => undefined;
+export let ITEM_BY_REF: (
+  ns: BaseType["namespace"],
+  name: string,
+) => BaseType[] | undefined = () => undefined;
+export let ITEMS_ITERATOR: (
+  includes: string,
+  andIncludes?: string[],
+) => Generator<BaseType> = function* () {};
+
+export let GEM_NS_NAMES: () => Generator<string> = function* () {};
+export let UNIQUE_NS_NAMES: () => Generator<string> = function* () {};
+export let ITEM_NS_NAMES: () => Generator<string> = function* () {};
+
+export let TRADE_TAG_TO_REF = new Map<string, string>();
+
+export let STAT_BY_MATCH_STR: (
+  name: string,
+) => { matcher: StatMatcher; stat: Stat } | undefined = () => undefined;
+export let STAT_BY_REF: (name: string) => Stat | undefined = () => undefined;
+export let STATS_ITERATOR: (
+  includes: string,
+  andIncludes?: string[],
+) => Generator<Stat> = function* () {};
+
+let localAugmentFilter: (
+  value: BaseType,
+  index: number,
+  array: BaseType[],
+) => unknown | undefined = () => undefined;
+
+export let TRADE_ITEM_BY_REF: (
+  itemQuery: {
+    baseType?: string;
+    name?: string;
+    rarity?: ItemRarity;
+    category?: ItemCategory;
+  },
+  forceCraftable?: boolean,
+) => BaseType[] | undefined = () => undefined;
+
+export let TRADE_STAT_BY_STAT_ID: (tradeId: string) => boolean = () => false;
+export let TRADE_STAT_BY_MATCH_STR: (
+  name: string,
+) => { [type: string]: string[] } | undefined = () => undefined;
+
+function dataBinarySearch(
+  data: Uint32Array,
+  value: number,
+  rowOffset: number,
+  rowSize: number,
+) {
+  let left = 0;
+  let right = data.length / rowSize - 1;
+  while (left <= right) {
+    const mid = Math.floor((left + right) / 2);
+    const midValue = data[mid * rowSize + rowOffset];
+    if (midValue < value) {
+      left = mid + 1;
+    } else if (midValue > value) {
+      right = mid - 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+function ndjsonFindLines<T>(ndjson: string) {
+  // it's preferable that passed `searchString` has good entropy
+  return function* (
+    searchString: string,
+    andIncludes: string[] = [],
+  ): Generator<T> {
+    let start = 0;
+    while (start !== ndjson.length) {
+      const matchPos = ndjson.indexOf(searchString, start);
+      if (matchPos === -1) break;
+      // works for first line too (-1 + 1 = 0)
+      start = ndjson.lastIndexOf("\n", matchPos) + 1;
+      const end = ndjson.indexOf("\n", matchPos);
+      const jsonLine = ndjson.slice(start, end);
+      if (andIncludes.every((str) => jsonLine.includes(str))) {
+        const parsed = JSON.parse(jsonLine) as T & { refName?: string; icon?: string };
+        if (parsed.refName && CUSTOM_ICONS[parsed.refName]) {
+          parsed.icon = CUSTOM_ICONS[parsed.refName];
+        }
+        yield parsed;
+      }
+      start = end + 1;
+    }
+  };
+}
+
+function itemNamesFromLines(items: Generator<BaseType>) {
+  let cached = "";
+  return function* (): Generator<string> {
+    if (!cached.length) {
+      for (const item of items) {
+        cached += item.name + "\n";
+      }
+    }
+
+    let start = 0;
+    while (start !== cached.length) {
+      const end = cached.indexOf("\n", start);
+      yield cached.slice(start, end);
+      start = end + 1;
+    }
+  };
+}
+
+async function loadItems(language: string) {
+  const ts = Date.now();
+  const ndjson = await (
+    await fetch(`${import.meta.env.BASE_URL}data/${language}/items.ndjson?t=${ts}`)
+  ).text();
+  const INDEX_WIDTH = 2;
+  const indexNames = new Uint32Array(
+    await (
+      await fetch(
+        `${import.meta.env.BASE_URL}data/${language}/items-name.index.bin`,
+      )
+    ).arrayBuffer(),
+  );
+  const indexRefNames = new Uint32Array(
+    await (
+      await fetch(
+        `${import.meta.env.BASE_URL}data/${language}/items-ref.index.bin`,
+      )
+    ).arrayBuffer(),
+  );
+
+  function commonFind(index: Uint32Array, prop: "name" | "refName") {
+    return function (
+      ns: BaseType["namespace"],
+      name: string,
+    ): BaseType[] | undefined {
+      let start = dataBinarySearch(
+        index,
+        Number(fnv1a(`${ns}::${name}`, { size: 32 })),
+        0,
+        INDEX_WIDTH,
+      );
+      if (start === -1) return undefined;
+      start = index[start * INDEX_WIDTH + 1];
+      const out: BaseType[] = [];
+      while (start !== ndjson.length) {
+        const end = ndjson.indexOf("\n", start);
+        const record = JSON.parse(ndjson.slice(start, end)) as BaseType;
+        if (record.namespace === ns && record[prop] === name) {
+          if (CUSTOM_ICONS[record.refName]) {
+            record.icon = CUSTOM_ICONS[record.refName];
+          }
+          out.push(record);
+          if (!record.disc && !record.unique) break;
+        } else {
+          break;
+        }
+        start = end + 1;
+      }
+      return out;
+    };
+  }
+
+  ITEM_BY_TRANSLATED = commonFind(indexNames, "name");
+  ITEM_BY_REF = commonFind(indexRefNames, "refName");
+  ITEMS_ITERATOR = ndjsonFindLines<BaseType>(ndjson);
+  GEM_NS_NAMES = itemNamesFromLines(ITEMS_ITERATOR('": "GEM"'));
+  UNIQUE_NS_NAMES = itemNamesFromLines(ITEMS_ITERATOR('": "UNIQUE"'));
+  ITEM_NS_NAMES = itemNamesFromLines(ITEMS_ITERATOR('": "ITEM"'));
+
+  TRADE_TAG_TO_REF = new Map<string, string>();
+  for (const item of ITEMS_ITERATOR('"tradeTag":')) {
+    TRADE_TAG_TO_REF.set(item.tradeTag!, item.refName);
+  }
+}
+
+function mergeStats(stats: Stat[]): Stat {
+  if (stats.length === 1) return stats[0];
+  const merged: Stat = {
+    ref: stats[0].ref,
+    better: stats[0].better,
+    matchers: [],
+    trade: {
+      ids: {},
+    },
+  };
+  const seenMatchers = new Set<string>();
+  for (const s of stats) {
+    if (s.trade.inverted !== undefined) merged.trade.inverted = s.trade.inverted;
+    if (s.trade.option !== undefined) merged.trade.option = s.trade.option;
+
+    if (s.matchers) {
+      for (const m of s.matchers) {
+        if (!seenMatchers.has(m.string)) {
+          seenMatchers.add(m.string);
+          merged.matchers.push(m);
+        }
+      }
+    }
+
+    if (s.trade.ids) {
+      for (const [type, ids] of Object.entries(s.trade.ids)) {
+        if (!merged.trade.ids[type]) {
+          merged.trade.ids[type] = [];
+        }
+        for (const id of ids) {
+          if (!merged.trade.ids[type].includes(id)) {
+            merged.trade.ids[type].push(id);
+          }
+        }
+      }
+    }
+  }
+  return merged;
+}
+
+type MatchedStat = { stat: Stat; matcher: StatMatcher };
+
+function preferOptionMatcher(matches: MatchedStat[]): MatchedStat[] {
+  const preferred = matches.find(
+    ({ stat, matcher }) => stat.trade.option && matcher.value != null,
+  );
+  if (!preferred || matches[0] === preferred) return matches;
+
+  return [preferred, ...matches.filter((match) => match !== preferred)];
+}
+
+async function loadStats(language: string) {
+  const ndjson = await (
+    await fetch(`${import.meta.env.BASE_URL}data/${language}/stats.ndjson`)
+  ).text();
+  const INDEX_WIDTH = 2;
+  const indexRef = new Uint32Array(
+    await (
+      await fetch(
+        `${import.meta.env.BASE_URL}data/${language}/stats-ref.index.bin`,
+      )
+    ).arrayBuffer(),
+  );
+  const indexMatcher = new Uint32Array(
+    await (
+      await fetch(
+        `${import.meta.env.BASE_URL}data/${language}/stats-matcher.index.bin`,
+      )
+    ).arrayBuffer(),
+  );
+
+  STAT_BY_REF = function (ref: string) {
+    const hash = Number(fnv1a(ref, { size: 32 }));
+    const foundIdx = dataBinarySearch(
+      indexRef,
+      hash,
+      0,
+      INDEX_WIDTH,
+    );
+    if (foundIdx === -1) return undefined;
+
+    const matchedStats: Stat[] = [];
+
+    const checkIndex = (idx: number) => {
+      const start = indexRef[idx * INDEX_WIDTH + 1];
+      const end = ndjson.indexOf("\n", start);
+      const parsed = JSON.parse(ndjson.slice(start, end)) as Stat;
+      if (parsed.ref === ref) {
+        matchedStats.push(parsed);
+      }
+    };
+
+    checkIndex(foundIdx);
+
+    let l = foundIdx - 1;
+    while (l >= 0 && indexRef[l * INDEX_WIDTH] === hash) {
+      checkIndex(l);
+      l--;
+    }
+
+    let r = foundIdx + 1;
+    while (
+      r < indexRef.length / INDEX_WIDTH &&
+      indexRef[r * INDEX_WIDTH] === hash
+    ) {
+      checkIndex(r);
+      r++;
+    }
+
+    if (matchedStats.length === 0) return undefined;
+    return mergeStats(matchedStats);
+  };
+
+  const findStatByExactMatch = function (matchStr: string) {
+    const hash = Number(fnv1a(matchStr, { size: 32 }));
+    const foundIdx = dataBinarySearch(
+      indexMatcher,
+      hash,
+      0,
+      INDEX_WIDTH,
+    );
+    if (foundIdx === -1) return undefined;
+
+    const matchedStats: MatchedStat[] = [];
+
+    const checkIndex = (idx: number) => {
+      const start = indexMatcher[idx * INDEX_WIDTH + 1];
+      const end = ndjson.indexOf("\n", start);
+      const stat = JSON.parse(ndjson.slice(start, end)) as Stat;
+
+      const matcher = stat.matchers.find(
+        (m) => m.string === matchStr || m.advanced === matchStr,
+      );
+      if (matcher) {
+        matchedStats.push({ stat, matcher });
+      }
+    };
+
+    checkIndex(foundIdx);
+
+    let l = foundIdx - 1;
+    while (l >= 0 && indexMatcher[l * INDEX_WIDTH] === hash) {
+      checkIndex(l);
+      l--;
+    }
+
+    let r = foundIdx + 1;
+    while (
+      r < indexMatcher.length / INDEX_WIDTH &&
+      indexMatcher[r * INDEX_WIDTH] === hash
+    ) {
+      checkIndex(r);
+      r++;
+    }
+
+    if (matchedStats.length === 0) {
+      // console.log('fnv1a32 collision')
+      return undefined;
+    }
+
+    const orderedMatches = preferOptionMatcher(matchedStats);
+    const mergedStat = mergeStats(orderedMatches.map((m) => m.stat));
+    return { stat: mergedStat, matcher: orderedMatches[0].matcher };
+  };
+
+  STATS_ITERATOR = ndjsonFindLines<Stat>(ndjson);
+  const canonicalMatcherByLowercase = new Map<string, string>();
+  for (const stat of STATS_ITERATOR('"matchers":')) {
+    for (const matcher of stat.matchers) {
+      canonicalMatcherByLowercase.set(
+        matcher.string.toLocaleLowerCase("en-US"),
+        matcher.string,
+      );
+      if (matcher.advanced) {
+        canonicalMatcherByLowercase.set(
+          matcher.advanced.toLocaleLowerCase("en-US"),
+          matcher.advanced,
+        );
+      }
+    }
+  }
+  STAT_BY_MATCH_STR = function (matchStr: string) {
+    const exact = findStatByExactMatch(matchStr);
+    if (exact) return exact;
+    const canonical = canonicalMatcherByLowercase.get(
+      matchStr.toLocaleLowerCase("en-US"),
+    );
+    return canonical ? findStatByExactMatch(canonical) : undefined;
+  };
+}
+
+// assertion, to avoid regressions in stats.ndjson
+const DELAYED_STAT_VALIDATION = new Set<string>();
+export function stat(text: string) {
+  DELAYED_STAT_VALIDATION.add(text);
+  return text;
+}
+
+export const CUSTOM_ICONS: Record<string, string> = reactive({});
+
+export async function init(lang: string) {
+  const [clientStringsRef, itemDrop, patrons, customIcons] = await Promise.all([
+    loadClientStrings("en"),
+    fetch(`${import.meta.env.BASE_URL}data/item-drop.json`).then((response) =>
+      response.json(),
+    ),
+    fetch(`${import.meta.env.BASE_URL}data/patrons.json`).then((response) =>
+      response.json(),
+    ),
+    loadCustomIcons(),
+  ]);
+  CLIENT_STRINGS_REF = clientStringsRef;
+  ITEM_DROP = itemDrop;
+  APP_PATRONS = patrons;
+  Object.assign(CUSTOM_ICONS, customIcons);
+
+  Host.onEvent("MAIN->CLIENT::custom-icon-added", (payload) => {
+    CUSTOM_ICONS[payload.refName] = payload.iconUrl;
+  });
+
+  await loadForLang(lang);
+
+  let failed = false;
+  const missing = [];
+
+  for (const text of DELAYED_STAT_VALIDATION) {
+    if (STAT_BY_REF(text) == null) {
+      // throw new Error(`Cannot find stat: ${text}`);
+      missing.push(text);
+      failed = true;
+    }
+  }
+  if (failed) {
+    // throw new Error(
+    //   `Cannot find stat${missing.length > 1 ? "s" : ""}: ${missing.join("\n")}`,
+    // );
+    console.warn(
+      "Cannot find stat" + (missing.length > 1 ? "s" : "") + missing.join("\n"),
+    );
+  }
+  DELAYED_STAT_VALIDATION.clear();
+}
+
+export function setLocalAugmentFilter(
+  filter: (value: BaseType, index: number, array: BaseType[]) => unknown,
+) {
+  localAugmentFilter = filter;
+}
+
+export async function loadForLang(lang: string) {
+  const [clientStrings] = await Promise.all([
+    loadClientStrings(lang),
+    loadItems(lang),
+    loadStats(lang),
+    loadTradeData(),
+  ]);
+  CLIENT_STRINGS = clientStrings;
+  loadUltraLateItems(localAugmentFilter);
+}
+
+async function loadCustomIcons(): Promise<Record<string, string>> {
+  try {
+    const response = await fetch("/custom-icons");
+    return await response.json();
+  } catch (error) {
+    console.error("Failed to load custom icons:", error);
+    return {};
+  }
+}
+
+export function loadUltraLateItems(
+  augmentFilter: (value: BaseType, index: number, array: BaseType[]) => unknown,
+) {
+  const a = Array.from(ITEMS_ITERATOR('"craftable": {"category": "SoulCore"}'));
+  const b = a.filter((r) => r.augment && r.augment.some((s) => s.tradeId));
+  const c = b.map((r) => ({
+    ...r,
+    augment: r.augment!.filter((s) => s.tradeId),
+  }));
+  const d = c.filter(augmentFilter);
+
+  AUGMENT_LIST = d;
+
+  AUGMENT_DATA_BY_AUGMENT = augmentsToLookup(AUGMENT_LIST);
+
+  AUGMENT_DATA_BY_TRADE_ID = augmentsToLookupTradeId(AUGMENT_LIST);
+}
+
+function augmentsToLookup(augmentList: BaseType[]): AugmentDataByAugment {
+  const augmentDataByAugment: AugmentDataByAugment = {};
+
+  for (const augment of augmentList) {
+    if (!augment.augment) continue;
+    for (const augmentStat of augment.augment) {
+      const { categories, string: text, values, tradeId } = augmentStat;
+      if (!tradeId) continue;
+      if (!augmentDataByAugment[augment.refName]) {
+        augmentDataByAugment[augment.refName] = [];
+      }
+      augmentDataByAugment[augment.refName].push({
+        augment: augment.name,
+        refName: augment.refName,
+        baseStat: text,
+        values,
+        id: tradeId[0],
+        categories,
+        icon: augment.icon,
+      });
+    }
+  }
+
+  return augmentDataByAugment;
+}
+
+function augmentsToLookupTradeId(
+  augmentList: BaseType[],
+): AugmentDataByTradeId {
+  const augmentDataByAugment: AugmentDataByTradeId = {};
+
+  for (const augment of augmentList) {
+    if (!augment.augment) continue;
+    for (const augmentStat of augment.augment) {
+      const { categories, string: text, values, tradeId } = augmentStat;
+      if (!tradeId) continue;
+      if (!augmentDataByAugment[tradeId[0]]) {
+        augmentDataByAugment[tradeId[0]] = [];
+      }
+      augmentDataByAugment[tradeId[0]].push({
+        augment: augment.name,
+        baseStat: text,
+        values,
+        id: tradeId[0],
+        categories,
+        icon: augment.icon,
+      });
+    }
+  }
+
+  return augmentDataByAugment;
+}
+
+async function loadTradeData() {
+  const trade = useTradeData();
+  await trade.load(true);
+  if (trade.error.value) {
+    console.error("Failed to load trade data:", trade.error.value);
+    return;
+  }
+
+  TRADE_ITEM_BY_REF = function (
+    itemQuery: {
+      baseType?: string;
+      name?: string;
+      rarity?: ItemRarity;
+      category?: ItemCategory;
+    },
+    forceCraftable?: boolean,
+  ): BaseType[] | undefined {
+    trade.expressInterest();
+
+    const items = trade.tradeItemData.value;
+
+    let base: BaseType | undefined;
+    const { baseType, name, rarity, category } = itemQuery;
+
+    if (category === ItemCategory.Gem) {
+      if (name && items.has(name)) {
+        base = {
+          name: name,
+          refName: name,
+          namespace: "GEM",
+          icon: "%NOT_FOUND%",
+          tags: [],
+          gem: {},
+        };
+      }
+    } else if (rarity === ItemRarity.Unique) {
+      if (name && items.has(`${name} ${baseType}`)) {
+        base = {
+          name: name,
+          refName: name,
+          namespace: "UNIQUE",
+          icon: "%NOT_FOUND%",
+          tags: [],
+          unique: {
+            base: baseType!,
+          },
+        };
+      }
+    } else if (!baseType) {
+      if (name && items.has(name)) {
+        // TODO: currency works without tradeTag, just ninja only, see if that is fine
+        const craftable = category
+          ? { category }
+          : forceCraftable
+            ? { category: name as ItemCategory }
+            : undefined;
+
+        base = {
+          name: name,
+          refName: name,
+          namespace: "ITEM",
+          icon: "%NOT_FOUND%",
+          tags: [],
+          craftable,
+        };
+      }
+    } else {
+      if (items.has(baseType)) {
+        base = {
+          name: baseType,
+          refName: baseType,
+          namespace: "ITEM",
+          icon: "%NOT_FOUND%",
+          tags: [],
+          craftable: { category: ItemCategory.Unknown },
+        };
+      }
+    }
+
+    if (base) {
+      if (CUSTOM_ICONS[base.refName]) {
+        base.icon = CUSTOM_ICONS[base.refName];
+      }
+    }
+
+    return base ? [base] : undefined;
+  };
+
+  TRADE_STAT_BY_STAT_ID = function (tradeId: string) {
+    trade.expressInterest();
+
+    return trade.tradeStatDataSet.value.has(tradeId);
+  };
+
+  TRADE_STAT_BY_MATCH_STR = function (name: string) {
+    trade.expressInterest();
+
+    const statData = trade.tradeStatData.value;
+
+    const stat = statData.get(name);
+    if (!stat) return;
+
+    // never going to write to these, just need to satisfy type
+    return stat as {
+      [x: string]: string[];
+    };
+  };
+}
+
+// Disable since this is export for tests
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export const __testExports = {
+  augmentsToLookup,
+  preferOptionMatcher,
+};

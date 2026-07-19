@@ -1,0 +1,44 @@
+{
+  "name": "poe2-gfn-price-checker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "macOS price checker for Path of Exile 2 running through GeForce NOW",
+  "scripts": {
+    "dev": "node build/script.mjs",
+    "build": "node build/script.mjs --prod",
+    "package": "electron-builder build",
+    "lint": "eslint --config .eslintrc.cjs src/main.ts src/AppTray.ts src/GfnScreenshotWatcher.ts src/proxy.ts src/RemoteLogger.ts src/server.ts src/host-files/ConfigStore.ts src/host-files/CustomIconsStore.ts src/host-files/file-uploads.ts src/windowing/GfnWindow.ts ../ipc/gfn-window-policy.ts ../ipc/local-request-trust.ts",
+    "fix": "eslint src --fix",
+    "check-types": "tsc --noemit",
+    "format": "prettier . --write "
+  },
+  "author": {
+    "name": "Vladimir Bochek"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vladmir-bc/poe2-gfn-price-checker.git"
+  },
+  "main": "dist/main.js",
+  "devDependencies": {
+    "@types/node": "22.x.x",
+    "@types/ws": "^8.5.3",
+    "@typescript-eslint/eslint-plugin": "^5.0.0",
+    "@typescript-eslint/parser": "^5.0.0",
+    "electron": "^40.9.1",
+    "electron-builder": "^26.8.1",
+    "esbuild": "^0.28.0",
+    "eslint": "^8.21.0",
+    "eslint-config-prettier": "^9.1.0",
+    "eslint-config-standard-with-typescript": "^31.0.0",
+    "eslint-plugin-import": "^2.20.2",
+    "eslint-plugin-n": "^15.0.0",
+    "eslint-plugin-promise": "^6.0.0",
+    "prettier": "3.4.2",
+    "typescript": "5.9.x",
+    "ws": "^8.16.0"
+  },
+  "overrides": {
+    "yauzl": "^3.3.1"
+  }
+}
